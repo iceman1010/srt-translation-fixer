@@ -15,12 +15,60 @@ line-limit (cpl/lines) problems, generalized to every language pair
 
 | Step | Component | What it does | Status |
 |---|---|---|---|
+| 0 | `SourcePreparer` | split a SOURCE cue (before translation) whose text would overflow the target's `cpl x lines` display capacity — per speaker line for dialogue, else at clause boundaries — so each part translates into a *fitting* cue; timing tiles the original interval | **implemented** (`--prepare`, runs before translation) |
 | 1 | Re-slotter | put translated text back onto the source cue timeline (repairs engine merge/drift) | **dropped** — measured dead on production data (see below) |
 | 2 | `TimeHarvester` | extend out-times (then in-times) exactly as far as needed to reach `chars <= cps * duration` — never past the neighbouring cue (2-frame min gap) and never beyond 7 s total; need-driven and anchored to neighbours/duration, so re-running is a no-op | **implemented** |
 | 3 | NeighborMerger | merge adjacent dense cues when the combined text fits `cpl x lines` (gains the gap seconds, averages the speed) | descoped — marginal (≤ 7 cues/file, see below) |
 | 4 | `LineWrapper` | re-break text to the target's cpl/lines: each CJK char breaks anywhere (kinsoku-ruled), Latin words are atomic, breaks consume spaces; balanced fill minimizes the longer line; runs **before** the harvester so re-timing covers the final char count; wraps that would break reading speed in locked slots are reverted (cps outranks line shape) | **implemented** |
 | 5 | Residual report | cues no mechanical step can save are reported with their exact character budget (`cps x duration = N chars` for speed, `cpl x lines` for display — or the split excess when word granularity blocks the wrap) and the text itself, ready for a condensation pass upstream | **implemented** |
 | 6 | Self-verification | re-run the validator on the output and reject any repair that makes its verdict worse (`--source`) | **implemented** |
+
+### Preparation mode (`--prepare`, step 0)
+
+The repair ladder works on an existing translation — but the capacity
+class (more text than `cpl x lines` can display) is uncurevable once the
+translation exists: re-wrapping cannot squeeze 30 characters into a
+26-character budget, so those cues land in the residual report forever.
+`--prepare` cures the class at the source: cues whose text would
+overflow the TARGET language's display budget are split **before**
+translation, and with a 1:1 translator each part comes back as a
+fitting cue.
+
+```text
+source.srt ──> srt-fixer --prepare --lang <target> ──> prepared.srt ──> translate (1:1) ──> repair ──> deliver
+```
+
+Mechanics, all need-driven (under-capacity cues pass through untouched):
+
+- **Dialogue cues** (every line starting with `-`) split per speaker
+  line first; a speaker line still over capacity splits further.
+- Otherwise the cue splits at the break candidates (clause punctuation,
+  whitespace) nearest an even distribution, into as many parts as the
+  projection requires — stepping `k` up until a fitting split exists.
+  A cue with no safe break point (e.g. one giant token) stays whole and
+  is reported as residual (condensation material).
+- **Projection factor** (source chars → estimated target chars, the
+  same plainLength basis the validator counts): 0.75 for CJK-class
+  targets (ja 13 cpl, zh 16 cpl) — the measured per-cue p75 of en→ja
+  through the 1:1 translator (whole-file ratios are 0.58–0.64, median
+  0.636, p90 0.833) — and 1.0 for other profiles (no measured pair
+  data; their 84-char capacity rarely binds). `--prepare-factor`
+  overrides for tuning.
+- **Timings** of the parts exactly tile the original cue's interval,
+  proportional to the parts' character share, with a best-effort 0.5 s
+  minimum part duration when the cue can afford one.
+- The split is accepted only after a gate proves text (modulo
+  whitespace) and timeline coverage are unchanged — same reject-
+  entirely convention as the repair gate.
+
+Splitting is deliberately **cps-neutral**: halving characters and
+seconds leaves reading speed unchanged, so dense cues remain the repair
+mode's problem after translation, and hopeless ones the condensation
+pass's. Measured on a real en→ja slice (dump #17, 40 source cues, live
+1:1 translation): cues overflowing the 26-char ja display budget drop
+from 8/40 (20%) to **0/52 (0%)** with the whole 919-cue file projecting
+clean (389 splits, 0 residual); billed characters unchanged (1,120 vs
+1,132 — splitting adds no cost).
 
 ### The verification gate (step 6 semantics)
 

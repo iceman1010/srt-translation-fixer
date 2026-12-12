@@ -42,6 +42,21 @@ final class CliTest extends TestCase
             [3.0, 5.0, 'fine'],
         ]));
 
+        // Prepare: cue 1 projects over the ja display budget (51 plain
+        // chars x 0.75 = 39 > 26) and splits cleanly; cue 2 passes
+        // through -> no residual, exit 0.
+        $this->fixtures['prepare'] = $this->tmp . '/prepare.srt';
+        file_put_contents($this->fixtures['prepare'], $this->srt([
+            [0.0, 4.0, 'The quick brown fox jumps over the lazy dog near the riverbank today'],
+            [10.0, 12.0, 'ok'],
+        ]));
+
+        // Prepare residual: 40 chars with no break candidate.
+        $this->fixtures['preparestuck'] = $this->tmp . '/prepare-stuck.srt';
+        file_put_contents($this->fixtures['preparestuck'], $this->srt([
+            [0.0, 4.0, str_repeat('x', 40)],
+        ]));
+
         $this->fixtures['broken'] = $this->tmp . '/broken.srt';
         file_put_contents($this->fixtures['broken'], "1\n00:00:01,000 --> 00:00:03,000\nHallo Welt\n\nBROKEN_LINE_WITHOUT_TIMESTAMP\nMehr Text\n\n");
 
@@ -262,6 +277,78 @@ final class CliTest extends TestCase
      * @param list<string> $args
      * @return array{0: int, 1: string}
      */
+    public function testPrepareDryRunExitsOkWithReport(): void
+    {
+        [$exit, $output] = $this->execute([$this->fixtures['prepare'], '--prepare', '-l', 'ja']);
+
+        $this->assertSame(0, $exit, $output);
+        $this->assertStringContainsString('prepare mode', $output);
+        $this->assertStringContainsString('captions:  2 -> 3', $output);
+        $this->assertStringContainsString('splits (1):', $output);
+        $this->assertStringContainsString('residual - no safe break point, these need condensation (0):', $output);
+        $this->assertStringContainsString('output:                  dry run', $output);
+    }
+
+    public function testPrepareOutWritesThePreparedFile(): void
+    {
+        $out = $this->tmp . '/prepared.srt';
+        [$exit, $output] = $this->execute([$this->fixtures['prepare'], '--prepare', '-l', 'ja', '--out', $out]);
+
+        $this->assertSame(0, $exit, $output);
+        $this->assertStringContainsString($out, $output);
+        $this->assertFileExists($out);
+        $this->assertSame(3, substr_count((string) file_get_contents($out), '-->'), 'one cue became two, the filler stays');
+    }
+
+    public function testPrepareResidualExitsResidual(): void
+    {
+        [$exit, $output] = $this->execute([$this->fixtures['preparestuck'], '--prepare', '-l', 'ja']);
+
+        $this->assertSame(3, $exit, $output);
+        $this->assertStringContainsString('no safe break point, these need condensation (1)', $output);
+        $this->assertStringContainsString('projected 30 > 26', $output);
+    }
+
+    public function testPrepareJsonEnvelope(): void
+    {
+        [$exit, $output] = $this->execute([$this->fixtures['prepare'], '--prepare', '-l', 'ja', '--json']);
+
+        $this->assertSame(0, $exit, $output);
+        $data = json_decode($output, true);
+        $this->assertIsArray($data);
+        $this->assertSame(0.75, $data['factor']);
+        $this->assertSame(26, $data['capacity']);
+        $this->assertTrue($data['applied']);
+        $this->assertSame(1, $data['summary']['cues_split']);
+        $this->assertSame(3, $data['summary']['cues_after']);
+        $this->assertArrayNotHasKey('blocks', $data, 'the bulky blocks stay out of the json envelope');
+    }
+
+    public function testPrepareInvalidFactorIsAUsageError(): void
+    {
+        [$exit] = $this->execute([$this->fixtures['prepare'], '--prepare', '-l', 'ja', '--prepare-factor', '0']);
+
+        $this->assertSame(2, $exit);
+    }
+
+    public function testPrepareMissingFileIsAnInputError(): void
+    {
+        [$exit] = $this->execute([$this->tmp . '/nope.srt', '--prepare', '-l', 'ja']);
+
+        $this->assertSame(1, $exit);
+    }
+
+    public function testPrepareLenientFileExitsOk(): void
+    {
+        // Same convention as repair mode: the loader accepts the file,
+        // so prepare runs (its short cues need no split); format errors
+        // are the validator's job.
+        [$exit, $output] = $this->execute([$this->fixtures['broken'], '--prepare', '-l', 'de']);
+
+        $this->assertSame(0, $exit, $output);
+        $this->assertStringContainsString('splits (0):', $output);
+    }
+
     private function execute(array $args): array
     {
         $cmd = 'php ' . escapeshellarg($this->bin);

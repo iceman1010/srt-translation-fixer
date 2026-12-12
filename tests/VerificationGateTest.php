@@ -319,6 +319,103 @@ final class VerificationGateTest extends TestCase
         $this->assertStringContainsString('could not parse the source', (string) $result['validator_skipped_reason']);
     }
 
+    public function testVerifyPreparedPassesOnACorrectSplit(): void
+    {
+        $input = [
+            ['start' => 0.0, 'end' => 2.0, 'lines' => ['aaaa bbbb cccc dddd eeee ffff gggg hhhh']],
+        ];
+        $prepared = [
+            ['start' => 0.0, 'end' => 1.0, 'lines' => ['aaaa bbbb cccc']],
+            ['start' => 1.0, 'end' => 2.0, 'lines' => ['dddd eeee ffff gggg hhhh']],
+        ];
+
+        $result = (new VerificationGate())->verifyPrepared($input, $prepared);
+
+        $this->assertSame([], $result);
+    }
+
+    public function testVerifyPreparedRejectsATextChange(): void
+    {
+        $input = [
+            ['start' => 0.0, 'end' => 2.0, 'lines' => ['aaaa bbbb cccc dddd eeee ffff gggg hhhh']],
+        ];
+        $prepared = [
+            ['start' => 0.0, 'end' => 1.0, 'lines' => ['aaaa bbbb cccc']],
+            ['start' => 1.0, 'end' => 2.0, 'lines' => ['XXXX eeee ffff gggg hhhh']],
+        ];
+
+        $result = (new VerificationGate())->verifyPrepared($input, $prepared);
+
+        $this->assertNotSame([], $result);
+        $this->assertStringContainsString('text changed', implode('; ', $result));
+    }
+
+    public function testVerifyPreparedRejectsAShrunkCueCount(): void
+    {
+        $input = [
+            ['start' => 0.0, 'end' => 1.0, 'lines' => ['aaaa bbbb cccc']],
+            ['start' => 1.0, 'end' => 2.0, 'lines' => ['dddd eeee ffff']],
+        ];
+        $prepared = [
+            ['start' => 0.0, 'end' => 2.0, 'lines' => ['aaaa bbbb cccc dddd eeee ffff']],
+        ];
+
+        $result = (new VerificationGate())->verifyPrepared($input, $prepared);
+
+        $this->assertStringContainsString('cue count shrank', implode('; ', $result));
+    }
+
+    public function testVerifyPreparedRejectsABrokenTiling(): void
+    {
+        $input = [
+            ['start' => 0.0, 'end' => 2.0, 'lines' => ['aaaa bbbb cccc dddd eeee ffff gggg hhhh']],
+        ];
+        // Last end moved AND a gap between the parts.
+        $prepared = [
+            ['start' => 0.0, 'end' => 1.0, 'lines' => ['aaaa bbbb cccc']],
+            ['start' => 1.5, 'end' => 2.5, 'lines' => ['dddd eeee ffff gggg hhhh']],
+        ];
+
+        $result = (new VerificationGate())->verifyPrepared($input, $prepared);
+
+        $reasons = implode('; ', $result);
+        $this->assertStringContainsString('last cue end moved', $reasons);
+        $this->assertStringContainsString('created gaps', $reasons, 'the 0.5s gap between the parts must be flagged');
+    }
+
+    public function testVerifyPreparedRejectsAnOverlap(): void
+    {
+        $input = [
+            ['start' => 0.0, 'end' => 2.0, 'lines' => ['aaaa bbbb cccc dddd eeee ffff gggg hhhh']],
+        ];
+        $prepared = [
+            ['start' => 0.0, 'end' => 1.0, 'lines' => ['aaaa bbbb cccc']],
+            ['start' => 0.5, 'end' => 2.0, 'lines' => ['dddd eeee ffff gggg hhhh']],
+        ];
+
+        $result = (new VerificationGate())->verifyPrepared($input, $prepared);
+
+        $this->assertStringContainsString('created overlaps', implode('; ', $result));
+    }
+
+    public function testVerifyPreparedRejectsCreatedEmptyCues(): void
+    {
+        $input = [
+            ['start' => 0.0, 'end' => 2.0, 'lines' => ['aaaa bbbb cccc dddd eeee ffff gggg hhhh']],
+        ];
+        $prepared = [
+            ['start' => 0.0, 'end' => 1.0, 'lines' => ['aaaa bbbb cccc']],
+            ['start' => 1.0, 'end' => 2.0, 'lines' => ['']],
+            ['start' => 1.0, 'end' => 2.0, 'lines' => ['dddd eeee ffff gggg hhhh']],
+        ];
+
+        $result = (new VerificationGate())->verifyPrepared($input, $prepared);
+
+        $reasons = implode('; ', $result);
+        $this->assertStringContainsString('created empty cues', $reasons);
+        $this->assertStringContainsString('created overlaps', $reasons, 'the duplicated timeline overlaps itself');
+    }
+
     /**
      * @param list<array{0: float, 1: float, 2: string}> $captions
      */

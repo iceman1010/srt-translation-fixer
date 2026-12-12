@@ -54,15 +54,20 @@ final class VerificationGate
      * captions are derived from cue start times within the validator's
      * 0.5s pairing tolerance, so a sanctioned in-pull can legitimately
      * reclassify a pairing (proven on dump #6: harvest-only, no
-     * wrapper, grows merged_captions by 2). All four are warning-tier
-     * and never fail a verdict on their own. Their deltas are REPORTED
-     * (sanctioned_deltas), never silently ignored; every other defect
-     * type is guarded and may not appear or grow.
+     * wrapper, grows merged_captions by 2). merge_timing rides on the
+     * same classification: its deficit is computed from the very start
+     * times the harvester pulls earlier toward the union (a repair can
+     * only shrink it for a fixed pairing), so a growing count is
+     * re-pairing bookkeeping, not damage - deltas are reported like the
+     * other sanctioned ones. All of these are warning-tier or
+     * timing-derived and never fail a verdict on the fixer's say-so;
+     * every other defect type is guarded and may not appear or grow.
      */
     public const SANCTIONED_TYPES = [
         'timestamp_mismatch',
         'reading_speed',
         'merged_captions',
+        'merge_timing',
         'split_captions',
         'extra_caption',
         'missing_caption',
@@ -159,6 +164,159 @@ final class VerificationGate
             'timestamp_mismatch_after' => $tsAfter,
             'sanctioned_deltas' => $sanctionedDeltas,
         ];
+    }
+
+    /**
+     * The gate for SourcePreparer (--prepare). The preparer splits
+     * source cues BEFORE translation, so the invariants differ from the
+     * fixer's repair gate: the cue count may GROW, and timings are not
+     * "only wider" - they are exactly re-tiled. What must hold:
+     *
+     *  1. Text preservation: the prepared cues carry exactly the input
+     *     text, in order, modulo whitespace (a split consumes the break
+     *     whitespace; joining the parts with a single space reproduces
+     *     the input after whitespace normalization).
+     *  2. Timing tiling: the prepared cues exactly cover the input's
+     *     interval - same first start, same last end, monotone, no
+     *     overlaps, no gaps, total duration identical within epsilon.
+     *  3. Sanity: no empty cue, no negative or zero-length cue, cue
+     *     count never shrinks (splitting only adds cues).
+     *
+     * A failed gate rejects the preparation entirely (the input blocks
+     * are returned unchanged) - same convention as the repair gate.
+     *
+     * @param list<array{start: float, end: float, lines: list<string>}> $inputBlocks
+     * @param list<array{start: float, end: float, lines: list<string>}> $preparedBlocks
+     * @return list<string> empty = passed
+     */
+    public function verifyPrepared(array $inputBlocks, array $preparedBlocks): array
+    {
+        $defects = [];
+        $add = function (string $reason) use (&$defects): void {
+            if (count($defects) < self::MAX_REASONS) {
+                $defects[] = $reason;
+            }
+        };
+
+        if (count($preparedBlocks) < count($inputBlocks)) {
+            $add(sprintf('cue count shrank: %d -> %d', count($inputBlocks), count($preparedBlocks)));
+        }
+
+        $inputText = $this->normalizedText($inputBlocks);
+        $preparedText = $this->normalizedText($preparedBlocks);
+        if ($inputText !== $preparedText) {
+            $add('text changed by the split (normalized input vs prepared text differ)');
+        }
+
+        if ($inputBlocks !== [] && $preparedBlocks !== []) {
+            $firstIn = (float) $inputBlocks[0]['start'];
+            $firstOut = (float) $preparedBlocks[0]['start'];
+            if (abs($firstIn - $firstOut) > self::EPSILON) {
+                $add(sprintf('first cue start moved: %.3f -> %.3f', $firstIn, $firstOut));
+            }
+
+            $lastIn = (float) end($inputBlocks)['end'];
+            $lastOut = (float) end($preparedBlocks)['end'];
+            if (abs($lastIn - $lastOut) > self::EPSILON) {
+                $add(sprintf('last cue end moved: %.3f -> %.3f', $lastIn, $lastOut));
+            }
+        }
+
+        $covered = 0.0;
+        $gapAfter = 0.0;
+        $gapBefore = 0.0;
+        $overlapAfter = 0.0;
+        $overlapBefore = 0.0;
+        $prevEnd = null;
+        $emptyAfter = 0;
+        $emptyBefore = 0;
+        $zeroDurAfter = 0;
+        $zeroDurBefore = 0;
+        foreach ($inputBlocks as $block) {
+            if (trim(implode(' ', array_map('strval', $block['lines'] ?? []))) === '') {
+                $emptyBefore++;
+            }
+            if ((float) $block['end'] - (float) $block['start'] <= self::EPSILON) {
+                $zeroDurBefore++;
+            }
+        }
+        // Gaps and overlaps BETWEEN adjacent cues exist legitimately in
+        // the input (subtitle files are full of inter-cue gaps) - the
+        // split may not ADD any. Compare totals instead of assuming a
+        // perfectly tiled input.
+        $tally = function (array $blocks) use (&$prevEnd, &$gapTotal, &$overlapTotal): void {
+            $prevEnd = null;
+            $gapTotal = 0.0;
+            $overlapTotal = 0.0;
+            foreach ($blocks as $block) {
+                $start = (float) $block['start'];
+                $end = (float) $block['end'];
+                if ($prevEnd !== null) {
+                    if ($start < $prevEnd - self::EPSILON) {
+                        $overlapTotal += $prevEnd - $start;
+                    } elseif ($start > $prevEnd + self::EPSILON) {
+                        $gapTotal += $start - $prevEnd;
+                    }
+                }
+                $prevEnd = $end;
+            }
+        };
+        $tally($inputBlocks);
+        $gapBefore = $gapTotal;
+        $overlapBefore = $overlapTotal;
+        foreach ($preparedBlocks as $i => $block) {
+            $start = (float) $block['start'];
+            $end = (float) $block['end'];
+            $text = trim(implode(' ', array_map('strval', $block['lines'] ?? [])));
+
+            if ($text === '') {
+                $emptyAfter++; // flagged below only when the split CREATED it
+            } elseif ($end - $start <= self::EPSILON) {
+                $zeroDurAfter++;
+            }
+            $covered += $end - $start;
+        }
+        $tally($preparedBlocks);
+        $gapAfter = $gapTotal;
+        $overlapAfter = $overlapTotal;
+        if ($overlapAfter > $overlapBefore + self::EPSILON * max(1, count($preparedBlocks))) {
+            $add(sprintf('the split created overlaps: %.3fs -> %.3fs total', $overlapBefore, $overlapAfter));
+        }
+        if ($gapAfter > $gapBefore + self::EPSILON * max(1, count($preparedBlocks))) {
+            $add(sprintf('the split created gaps in the timeline: %.3fs -> %.3fs total', $gapBefore, $gapAfter));
+        }
+        if ($emptyAfter > $emptyBefore) {
+            $add(sprintf('the split created empty cues: %d -> %d', $emptyBefore, $emptyAfter));
+        }
+        if ($zeroDurAfter > $zeroDurBefore) {
+            $add(sprintf('the split created zero-length cues: %d -> %d', $zeroDurBefore, $zeroDurAfter));
+        }
+
+        $inputCovered = 0.0;
+        foreach ($inputBlocks as $block) {
+            $inputCovered += max(0.0, (float) $block['end'] - (float) $block['start']);
+        }
+        if (abs($covered - $inputCovered) > self::EPSILON * max(1, count($preparedBlocks))) {
+            $add(sprintf('total duration changed: %.3fs -> %.3fs (the parts must tile the original intervals)', $inputCovered, $covered));
+        }
+
+        return $defects;
+    }
+
+    /**
+     * Whole-block-list text as one whitespace-normalized string: the
+     * fingerprint the text-preservation check compares.
+     *
+     * @param list<array{start: float, end: float, lines: list<string>}> $blocks
+     */
+    private function normalizedText(array $blocks): string
+    {
+        $parts = [];
+        foreach ($blocks as $block) {
+            $parts[] = trim(implode(' ', array_map('strval', $block['lines'] ?? [])));
+        }
+
+        return trim(preg_replace('/\s+/u', ' ', implode(' ', $parts)) ?? '');
     }
 
     /**

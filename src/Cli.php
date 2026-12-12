@@ -5,12 +5,19 @@ namespace SrtFixer;
 /**
  * Command-line front end for the subtitle translation fixer.
  *
- * Expects exactly one positional argument (the translated subtitle
- * file) and the target language (--lang - in the pipeline the language
- * is always known, since it is the language the file was translated
- * into). Prints a human-readable report of the applied repairs and the
- * residual cues that only a shorter translation can save. Without
- * --out nothing is written (dry run).
+ * Two modes:
+ *   default   - repair a TRANSLATED subtitle file against the target
+ *               language's readability profile (--lang = the language
+ *               the file was translated into);
+ *   --prepare - split the SOURCE file's over-capacity cues before
+ *               translation, so the target language's cues fit its
+ *               display limits (--lang = the language the file will be
+ *               translated INTO).
+ *
+ * Expects exactly one positional argument (the subtitle file) and the
+ * language (--lang). Prints a human-readable report of the applied
+ * repairs / splits and the residual cues that only a shorter
+ * translation can save. Without --out nothing is written (dry run).
  */
 final class Cli
 {
@@ -59,6 +66,14 @@ final class Cli
             return self::fail('--max-cps expects a number, got ' . $options['max_cps'], $json, self::EXIT_USAGE, true);
         }
 
+        if ($options['prepare_factor'] !== null && (!is_numeric($options['prepare_factor']) || (float) $options['prepare_factor'] <= 0)) {
+            return self::fail('--prepare-factor expects a positive number, got ' . $options['prepare_factor'], $json, self::EXIT_USAGE, true);
+        }
+
+        if ($options['prepare']) {
+            return self::runPrepare($options, $json);
+        }
+
         $fixer = new SrtTranslationFixer();
 
         try {
@@ -96,7 +111,54 @@ final class Cli
     }
 
     /**
-     * @return array{files: list<string>, lang: string|null, max_cps: string|null, out: string|null, source: string|null, json: bool, help: bool, version: bool}|null
+     * The --prepare mode: split a source file's over-capacity cues
+     * before translation. Reuses the fixer's exit codes: 0 clean, 3
+     * prepared with residuals (condensation material), 4 gate
+     * rejection, 1/2 input/usage errors.
+     *
+     * @param array<string, mixed> $options
+     */
+    private static function runPrepare(array $options, bool $json): int
+    {
+        $lang = $options['lang'];
+
+        $preparer = new SourcePreparer();
+        if ($options['prepare_factor'] !== null) {
+            try {
+                $preparer->setFactorOverride((float) $options['prepare_factor']);
+            } catch (\InvalidArgumentException $e) {
+                return self::fail($e->getMessage(), $json, self::EXIT_USAGE, true);
+            }
+        }
+
+        try {
+            $result = $preparer->prepare($options['files'][0], $lang);
+        } catch (\InvalidArgumentException $e) {
+            return self::fail($e->getMessage(), $json, self::EXIT_INPUT_ERROR);
+        }
+
+        if (!$result['applied']) {
+            // A rejected preparation is never written; the rendered
+            // envelope carries the gate's reasons.
+            echo $json ? self::renderJson($result, null) : self::renderPrepareReport($result, null);
+            return self::EXIT_REJECTED;
+        }
+
+        if ($options['out'] !== null) {
+            try {
+                (new SrtTranslationFixer())->toFile($result, $options['out']);
+            } catch (\Throwable $e) {
+                return self::fail('could not write the prepared file: ' . $e->getMessage(), $json, self::EXIT_INPUT_ERROR);
+            }
+        }
+
+        echo $json ? self::renderJson($result, $options['out']) : self::renderPrepareReport($result, $options['out']);
+
+        return $result['residual'] === [] ? self::EXIT_OK : self::EXIT_RESIDUAL;
+    }
+
+    /**
+     * @return array{files: list<string>, lang: string|null, max_cps: string|null, out: string|null, source: string|null, prepare: bool, prepare_factor: string|null, json: bool, help: bool, version: bool}|null
      */
     private static function parseOptions(array $args): ?array
     {
@@ -106,12 +168,20 @@ final class Cli
             'max_cps' => null,
             'out' => null,
             'source' => null,
+            'prepare' => false,
+            'prepare_factor' => null,
             'json' => false,
             'help' => false,
             'version' => false,
         ];
 
-        $valueNames = ['--lang' => 'lang', '--out' => 'out', '--max-cps' => 'max_cps', '--source' => 'source'];
+        $valueNames = [
+            '--lang' => 'lang',
+            '--out' => 'out',
+            '--max-cps' => 'max_cps',
+            '--source' => 'source',
+            '--prepare-factor' => 'prepare_factor',
+        ];
 
         for ($i = 0, $n = count($args); $i < $n; $i++) {
             $arg = $args[$i];
@@ -122,6 +192,8 @@ final class Cli
                 $options['version'] = true;
             } elseif ($arg === '--json') {
                 $options['json'] = true;
+            } elseif ($arg === '--prepare') {
+                $options['prepare'] = true;
             } elseif ($arg === '-l') {
                 if (++$i >= $n) {
                     return null;
@@ -132,7 +204,7 @@ final class Cli
                     return null;
                 }
                 $options[$valueNames[$arg]] = $args[$i];
-            } elseif (preg_match('/^(--lang|--out|--max-cps|--source)=(.*)$/', $arg, $m) === 1) {
+            } elseif (preg_match('/^(--lang|--out|--max-cps|--source|--prepare-factor)=(.*)$/', $arg, $m) === 1) {
                 $options[$valueNames[$m[1]]] = $m[2];
             } elseif ($arg !== '' && $arg[0] === '-') {
                 return null;
@@ -325,6 +397,90 @@ final class Cli
         return implode("\n", $lines);
     }
 
+    /** Human report for the --prepare mode (source splitting). */
+    private static function renderPrepareReport(array $result, ?string $out): string
+    {
+        $profile = $result['profile'];
+        $summary = $result['summary'];
+
+        $lines = [];
+        $lines[] = self::versionString() . ' - prepare mode';
+        $lines[] = '';
+        $lines[] = '  file:      ' . $result['file'];
+        $lines[] = sprintf(
+            '  language:  %s (profile: %s cps / %d cpl / %d lines) - the language this file will be translated INTO',
+            $result['language'],
+            $profile['cps'],
+            $profile['cpl'],
+            $profile['lines']
+        );
+        $lines[] = sprintf(
+            '  projection: source chars x %s; a cue is split when the projection exceeds the %d-char display budget (%d cpl x %d lines)',
+            rtrim(rtrim((string) $result['factor'], '0'), '.'),
+            $result['capacity'],
+            $profile['cpl'],
+            $profile['lines']
+        );
+        $lines[] = sprintf('  captions:  %d -> %d (%d cues split)', $summary['cues_before'], $summary['cues_after'], $summary['cues_split']);
+        $lines[] = '';
+
+        if (!$result['applied']) {
+            $lines[] = 'verification: REJECTED - nothing was applied, nothing written:';
+            foreach ($result['verification'] as $reason) {
+                $lines[] = '  - ' . $reason;
+            }
+            $lines[] = '';
+            return implode("\n", $lines);
+        }
+
+        $splits = $result['splits'];
+        $lines[] = sprintf('splits (%d):', count($splits));
+        if ($splits === []) {
+            $lines[] = '  none - no cue projects over the display capacity';
+        }
+        foreach ($splits as $split) {
+            $lines[] = sprintf(
+                '  #%-5d %s  -> %d parts  (projected %d > %d)',
+                $split['caption'],
+                self::ts($split['start']),
+                $split['parts'],
+                (int) ceil($split['chars_before'] * $result['factor']),
+                $result['capacity']
+            );
+        }
+        $lines[] = '';
+
+        $residual = $result['residual'];
+        $lines[] = sprintf('residual - no safe break point, these need condensation (%d):', count($residual));
+        if ($residual === []) {
+            $lines[] = '  none';
+        }
+        foreach ($residual as $cue) {
+            $lines[] = sprintf(
+                '  #%-5d %s  projected %d > %d  (cut %d+)  %s',
+                $cue['caption'],
+                self::ts($cue['start']),
+                $cue['projected'],
+                $cue['char_budget'],
+                $cue['chars_over'],
+                self::preview($cue['text'])
+            );
+        }
+        $lines[] = '';
+
+        $lines[] = 'summary:';
+        $lines[] = sprintf(
+            '  projected over capacity: %d -> %d cues',
+            $summary['projected_over_before'],
+            $summary['projected_over_after']
+        );
+        $lines[] = '  note:                    reading speed (cps) is unchanged by splitting - dense cues are repaired after translation';
+        $lines[] = '  output:                  ' . ($out !== null ? $out : 'dry run - pass --out to write the prepared file');
+        $lines[] = '';
+
+        return implode("\n", $lines);
+    }
+
     private static function renderJson(array $result, ?string $out): string
     {
         unset($result['blocks']); // bulky; cues are fully described by fixes/residual
@@ -360,10 +516,10 @@ final class Cli
     {
         return <<<TXT
 Usage:
-  srt-fixer <translation-file> --lang <code> [options]
+  srt-fixer <translation-file> --lang <code> [options]   repair a translation
+  srt-fixer <source-file> --lang <code> --prepare        prepare a source for translation
 
-Repairs reading-speed (cps) and line-limit problems in a translated
-subtitle file: cues that exceed the target language's profile limits are
+Repair mode: cues that exceed the target language's profile limits are
 re-wrapped to the cpl/lines limits with script-aware rules (word
 boundaries for Latin scripts, kinsoku for CJK) and extended into the
 surrounding gaps (out-time first, then the in-time if still needed),
@@ -372,12 +528,31 @@ be saved mechanically are reported with their character budget. Every
 repair is accepted only after a self-verification gate proves it harmless
 (structural checks always; a full validator comparison with --source).
 
+Prepare mode (--prepare): for the file BEFORE translation. Source cues
+whose text would overflow the target language's display capacity
+(cpl x lines, projected from measured length ratios) are split into
+smaller cues - per speaker line for dialogue, otherwise at clause
+boundaries - with the cue's timing tiled across the parts. With a 1:1
+translator this cures the capacity class: each part translates into a
+fitting cue instead of an unwrappable overflow. Splitting does not
+change reading speed (cps); dense cues are the repair mode's problem
+after translation. Every split is accepted only after a gate proves
+text and timing coverage unchanged.
+
 Options:
-  -l, --lang <code>   Target language (BCP-47-ish), e.g. ja, de, zh-Hant
-      --source <file> The original subtitle file; enables the full validator
-                      comparison in the self-verification gate
-      --max-cps <F>   Override the profile's reading-speed limit
-      --out <file>    Write the fixed subtitle file (without it: dry run)
+  -l, --lang <code>   Language (BCP-47-ish), e.g. ja, de, zh-Hant.
+                      Repair mode: the language the file was translated
+                      into. Prepare mode: the language the file will be
+                      translated INTO.
+      --prepare       Prepare a source file (split over-capacity cues)
+                      instead of repairing a translation
+      --prepare-factor <F>
+                      Projection factor override (default: 0.75 for
+                      CJK-class targets, 1.0 otherwise; >1 allowed)
+      --source <file> (repair only) The original subtitle file; enables the full
+                      validator comparison in the self-verification gate
+      --max-cps <F>   (repair only) Override the profile's reading-speed limit
+      --out <file>    Write the fixed/prepared subtitle file (without it: dry run)
       --json          Print the machine-readable result envelope
   -h, --help          Show this help
   -V, --version       Show the version
